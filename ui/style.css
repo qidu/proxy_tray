@@ -269,34 +269,6 @@ header strong {
   margin-top: 2px;
 }
 
-/* Last updated in stats */
-.stat-last-updated {
-  grid-column: 1 / -1; /* Full width */
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-1);
-  padding-top: var(--space-2);
-  margin-top: var(--space-1);
-  border-top: 1px solid var(--color-border);
-}
-
-.stat-last-updated span {
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  color: var(--color-muted-foreground);
-  font-variant-numeric: tabular-nums;
-}
-
-.stat-last-updated label {
-  font-size: var(--text-xs);
-  color: var(--color-muted-foreground);
-  font-weight: var(--font-weight-medium);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  margin: 0;
-}
-
 /* Button Row */
 .row {
   display: flex;
@@ -361,6 +333,7 @@ button .icon {
 
 /* Mini buttons (compact) */
 button.mini {
+  justify-content: center;
   padding: var(--space-1) var(--space-2);
   font-size: var(--text-xs);
   min-height: 28px;

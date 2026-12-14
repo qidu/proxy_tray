@@ -759,7 +759,7 @@ fn spawn_wake_watchdog(app: AppHandle, state: Arc<ProxyState>) {
                 let reason = format!("OS wake detected (sleep gap ~{approx_secs}s)");
                 check_health_and_recover(&app, &state, &reason, true).await;
                 tick_count = 0;
-            } else if tick_count % PERIODIC_HEALTH_TICKS == 0 {
+            } else if tick_count.is_multiple_of(PERIODIC_HEALTH_TICKS) {
                 check_health_and_recover(&app, &state, "periodic health check", false).await;
             }
         }

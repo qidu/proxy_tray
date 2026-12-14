@@ -15,6 +15,8 @@ const RESERVED_CATEGORY_KEYS = new Set(['upstream_mode', 'base_url', 'api_key', 
 
 /** Whether the proxy is running, as of the last status render. */
 let running = false;
+let lastStatus = null;
+let lastUpdatedAt = null;
 
 /** Lines kept in the LOG section; older lines are dropped so a chatty proxy
  *  cannot grow the DOM without bound. */
@@ -91,27 +93,41 @@ async function run(where, command, args, buttonEl = null) {
   }
 }
 
-/** Format uptime in milliseconds to a human-readable string with h/m/s/ms units. */
+/** Format milliseconds as a compact duration with h/m/s units. */
 function formatUptime(uptimeMs) {
-  if (uptimeMs < 1000) {
-    return 'just started';
-  }
   const totalSeconds = Math.floor(uptimeMs / 1000);
   if (totalSeconds < 60) {
-    return `up ${totalSeconds}s`;
+    return `${totalSeconds}s`;
   }
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
   if (minutes < 60) {
-    return seconds > 0 ? `up ${minutes}m ${seconds}s` : `up ${minutes}m`;
+    return seconds > 0 ? `${minutes}m${seconds}s` : `${minutes}m`;
   }
   const hours = Math.floor(minutes / 60);
   const remainingMinutes = minutes % 60;
-  return remainingMinutes > 0 ? `up ${hours}h ${remainingMinutes}m` : `up ${hours}h`;
+  return remainingMinutes > 0 ? `${hours}h${remainingMinutes}m` : `${hours}h`;
+}
+
+function renderEndpoint() {
+  if (!lastStatus) return;
+  const status = lastStatus;
+  const updated = running && lastUpdatedAt
+    ? `status update at ${lastUpdatedAt.toLocaleTimeString()}`
+    : null;
+  $('endpoint').textContent = [
+    status.pid ? `pid ${status.pid}` : null,
+    status.uptimeMs !== undefined ? `uptime ${formatUptime(status.uptimeMs)}` : null,
+    updated,
+    status.version ? `Ver ${status.version}` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
 }
 
 function renderStatus(status) {
   running = Boolean(status && status.running);
+  lastStatus = status;
   const reloadError = (status && status.reloadError) || '';
   const error = (status && status.error) || '';
   const activeRequests = status && status.activeRequests ? Number(status.activeRequests) : 0;
@@ -119,13 +135,7 @@ function renderStatus(status) {
 
   $('dot').className = `dot ${error || reloadError ? 'error' : running ? 'running' : 'stopped'}${isServing ? ' serving' : ''}`;
   $('headline').textContent = running ? `Proxy running on: ${status.port}` : 'Stopped';
-  $('endpoint').textContent = [
-    status && status.pid ? `pid ${status.pid}` : null,
-    status && status.uptimeMs !== undefined ? formatUptime(status.uptimeMs) : null,
-    status && status.version ? `(ver ${status.version})` : null,
-  ]
-    .filter(Boolean)
-    .join(' · ');
+  renderEndpoint();
 
   // Update toggle button with square icon for Stop and triangle icon for Start
   const toggleBtn = $('toggle');
@@ -317,12 +327,10 @@ function animateTokenCounter(target) {
   tokenAnimationFrame = requestAnimationFrame(tick);
 }
 
-/** Update the "last updated" timestamp in the stats section. */
+/** Record freshness and show it alongside uptime in the status header. */
 function updateLastUpdated() {
-  const el = $('last-updated');
-  if (el) {
-    el.textContent = new Date().toLocaleTimeString();
-  }
+  lastUpdatedAt = new Date();
+  renderEndpoint();
 }
 
 function onExport(event) {
@@ -725,7 +733,7 @@ async function testSelectedModel() {
   }
 
   btn.disabled = false;
-  btnText.textContent = 'Test now';
+  btnText.textContent = 'Test Now';
   testingInProgress = false;
 }
 
