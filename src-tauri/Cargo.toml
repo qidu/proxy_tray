@@ -1,6 +1,6 @@
 [package]
 name = "proxy-tray"
-version = "0.1.0"
+version = "0.1.5"
 description = "Tray app that supervises the model-proxy-v3 SEA binary over JSON-RPC"
 edition = "2021"
 

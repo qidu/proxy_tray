@@ -9,22 +9,24 @@
 mod firewall;
 mod rpc;
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 use tauri::{
     image::Image,
     menu::{MenuBuilder, MenuEvent, MenuItem, MenuItemBuilder, SubmenuBuilder},
     tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, WindowEvent,
 };
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_shell::{process::CommandEvent, ShellExt};
+use tokio::sync::mpsc;
 
-use rpc::RpcClient;
+use rpc::{NdjsonFramer, RpcClient, RPC_SHUTDOWN_TIMEOUT};
 
 /// Tray art. `image-png` is a non-default tauri feature — without it these
 /// compile but fail to decode at runtime; see src-tauri/Cargo.toml.
@@ -45,6 +47,36 @@ const HOME_CONFIG_RELATIVE: &str = ".config/model-proxy-v3/proxy_config.toml";
 /// anyway, and how often to re-check.
 const PORT_FREE_TIMEOUT: Duration = Duration::from_secs(5);
 const PORT_FREE_POLL: Duration = Duration::from_millis(50);
+/// Bounded timeout for live health probes (`status.get` + loopback TCP).
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Wake watchdog cadence and sleep-gap detection threshold (Windows & macOS).
+const WAKE_WATCHDOG_TICK: Duration = Duration::from_secs(5);
+const WAKE_JUMP_THRESHOLD: Duration = Duration::from_secs(15);
+/// Periodic health/uptime refresh cadence (2 * 5s = 10s).
+const PERIODIC_HEALTH_TICKS: u32 = 2;
+/// Auto-restart after this many consecutive failed periodic health probes.
+const UNHEALTHY_RESTART_THRESHOLD: u32 = 2;
+/// Bounded lossy sink queue for decoupling sidecar pipe reads from logging/UI emits.
+const SIDECAR_SINK_QUEUE_CAPACITY: usize = 256;
+
+/// Detect whether the OS likely slept and woke up between two watchdog ticks.
+///
+/// - On macOS, `Instant` (`CLOCK_UPTIME_RAW`) pauses during sleep while `SystemTime` jumps.
+/// - On Windows, `SystemTime` and `Instant` (`QueryPerformanceCounter`) advance across
+///   S3 / Modern Standby sleep, causing a single 5s sleep tick to span >= 15s.
+fn is_wake_jump(wall_elapsed: Option<Duration>, mono_elapsed: Duration) -> bool {
+    let wall_jumped = wall_elapsed
+        .map(|d| d >= WAKE_JUMP_THRESHOLD)
+        .unwrap_or(false);
+    let mono_jumped = mono_elapsed >= WAKE_JUMP_THRESHOLD;
+    wall_jumped || mono_jumped
+}
+
+enum SidecarSinkEvent {
+    Notification(Value),
+    StderrLine(String),
+    StreamError(String),
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum ProxyStatus {
@@ -89,6 +121,11 @@ struct ProxyState {
     /// for from a crash (doc §5). Cleared by the reader when it classifies the
     /// exit.
     stopping: AtomicBool,
+    /// Serializes start/stop/restart/wake-recovery transitions so concurrent
+    /// callers cannot spawn duplicate sidecars.
+    lifecycle_lock: tokio::sync::Mutex<()>,
+    /// Consecutive failed health probes while attached; drives auto-recovery.
+    consecutive_health_failures: Mutex<u32>,
 }
 
 impl ProxyState {
@@ -223,13 +260,14 @@ pub fn run() {
             proxy_start,
             proxy_stop,
             proxy_restart,
+            proxy_check_health,
             rpc_call,
             reload_config,
             export_provider,
             open_dashboard,
         ])
         .setup(|app| {
-            app.manage(Arc::new(ProxyState {
+            let state = Arc::new(ProxyState {
                 rpc: RpcClient::new(),
                 config_path: resolve_config_path(app.config()),
                 port: resolve_port(app.config()),
@@ -237,18 +275,29 @@ pub fn run() {
                 proxy_version: Mutex::new(None),
                 reload_error: Mutex::new(None),
                 stopping: AtomicBool::new(false),
-            }));
+                lifecycle_lock: tokio::sync::Mutex::new(()),
+                consecutive_health_failures: Mutex::new(0),
+            });
+            app.manage(Arc::clone(&state));
             app.manage(build_tray(app)?);
             hide_on_close(app.handle());
             // A failed autostart is not fatal: the tray goes amber and the
             // window shows why, which beats an app that will not launch.
-            if let Err(err) = spawn_proxy(app.handle().clone()) {
+            if let Err(err) = spawn_proxy_locked(app.handle().clone(), &state) {
                 eprintln!("[tray] {err}");
             }
+            // Start the cross-platform OS wake detector and periodic health watchdog.
+            spawn_wake_watchdog(app.handle().clone(), state);
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            if let RunEvent::Exit = event {
+                let state = state_of(app_handle);
+                tauri::async_runtime::block_on(stop_proxy(app_handle, &state));
+            }
+        });
 }
 
 /// Build the tray icon and its menu.
@@ -301,10 +350,39 @@ fn build_tray(app: &tauri::App) -> tauri::Result<TrayMenu> {
     Ok(TrayMenu { status, toggle })
 }
 
-/// Re-derive the tray icon, tooltip and status label from the current state,
-/// then tell the window. Every state change funnels through here so the tray
-/// and the process state cannot disagree.
-async fn refresh_tray(app: &AppHandle, state: &Arc<ProxyState>) {
+/// Live liveness probe: verifies both stdio JSON-RPC (`status.get`) and loopback
+/// TCP listener reachability (`127.0.0.1:<port>`) concurrently within `timeout`.
+async fn probe_health(state: &Arc<ProxyState>, timeout: Duration) -> Result<Value, String> {
+    if !state.rpc.is_attached() {
+        return Err("the proxy is not running".to_string());
+    }
+    let port = state.port;
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let tcp_handle =
+        tauri::async_runtime::spawn_blocking(move || TcpStream::connect_timeout(&addr, timeout));
+    let rpc_res = Arc::clone(&state.rpc)
+        .call_with_timeout("status.get", json!({}), timeout)
+        .await;
+    let tcp_res = tcp_handle.await;
+    let status_val = rpc_res.map_err(|err| format!("RPC status.get probe failed: {err}"))?;
+    match tcp_res {
+        Ok(Ok(stream)) => {
+            drop(stream);
+            Ok(status_val)
+        }
+        Ok(Err(err)) => Err(format!("HTTP loopback 127.0.0.1:{port} unreachable: {err}")),
+        Err(err) => Err(format!("HTTP loopback probe task failed: {err}")),
+    }
+}
+
+/// Update the tray icon, tooltip, menu, and window status from cached state
+/// without issuing a blocking RPC round-trip.
+fn refresh_tray_snapshot(
+    app: &AppHandle,
+    state: &Arc<ProxyState>,
+    uptime_ms: Option<u64>,
+    active_requests: Option<u64>,
+) {
     let status = state.status();
     let reload_error = state.reload_error.lock().unwrap().clone();
     let version = state.proxy_version.lock().unwrap().clone();
@@ -355,32 +433,69 @@ async fn refresh_tray(app: &AppHandle, state: &Arc<ProxyState>) {
         None => eprintln!("[tray] no tray menu in state"),
     }
 
-    // Fetch uptime from the proxy via RPC (if running) so the window gets it.
-    let uptime_ms = if state.rpc.is_attached() {
-        match Arc::clone(&state.rpc).call("status.get", json!({})).await {
-            Ok(result) => result.get("uptimeMs").and_then(|v| v.as_u64()),
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
-
     let mut payload = json!({
         "running": status.is_running(),
         "port": state.port,
         "label": label,
         "error": error,
         "reloadError": reload_error,
+        "configPath": state
+            .config_path
+            .as_ref()
+            .map(|path| path.to_string_lossy()),
+        "cwd": std::env::current_dir()
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned()),
+        "homeConfigPath": dirs::home_dir().map(|home| {
+            home.join(HOME_CONFIG_RELATIVE)
+                .to_string_lossy()
+                .into_owned()
+        }),
     });
+    if status.is_running() {
+        if let Some(pid) = state.rpc.pid() {
+            payload["pid"] = json!(pid);
+        }
+    }
     if let Some(uptime) = uptime_ms {
         payload["uptimeMs"] = json!(uptime);
+    }
+    if let Some(active) = active_requests {
+        payload["activeRequests"] = json!(active);
+    }
+    if let Some(ver) = version {
+        payload["version"] = json!(ver);
     }
     let _ = app.emit("proxy://status", payload);
 }
 
-/// Spawn the sidecar and pump its stdout into the RPC client.
-fn spawn_proxy(app: AppHandle) -> Result<(), String> {
-    let state = state_of(&app);
+/// Re-derive the tray icon, tooltip and status label from the current state,
+/// fetching bounded live uptime when running.
+async fn refresh_tray(app: &AppHandle, state: &Arc<ProxyState>) {
+    let (uptime_ms, active_requests) = if state.status().is_running() && state.rpc.is_attached() {
+        match Arc::clone(&state.rpc)
+            .call_with_timeout("status.get", json!({}), HEALTH_PROBE_TIMEOUT)
+            .await
+        {
+            Ok(result) => (
+                result.get("uptimeMs").and_then(|v| v.as_u64()),
+                result.get("activeRequests").and_then(|v| v.as_u64()),
+            ),
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+    refresh_tray_snapshot(app, state, uptime_ms, active_requests);
+}
+
+async fn start_proxy(app: AppHandle, state: &Arc<ProxyState>) -> Result<(), String> {
+    let _guard = state.lifecycle_lock.lock().await;
+    spawn_proxy_locked(app, state)
+}
+
+/// Spawn the sidecar and pump its stdout into the RPC client (caller holds `lifecycle_lock` or runs during setup).
+fn spawn_proxy_locked(app: AppHandle, state: &Arc<ProxyState>) -> Result<(), String> {
     if state.rpc.is_attached() {
         return Err("the proxy is already running".to_string());
     }
@@ -399,7 +514,7 @@ fn spawn_proxy(app: AppHandle) -> Result<(), String> {
         Err(err) => {
             return Err(fail_start(
                 &app,
-                &state,
+                state,
                 format!("could not locate the sidecar: {err}"),
             ))
         }
@@ -410,12 +525,14 @@ fn spawn_proxy(app: AppHandle) -> Result<(), String> {
         Err(err) => {
             return Err(fail_start(
                 &app,
-                &state,
+                state,
                 format!("could not start the proxy: {err}"),
             ))
         }
     };
 
+    state.stopping.store(false, Ordering::SeqCst);
+    *state.consecutive_health_failures.lock().unwrap() = 0;
     state.rpc.attach(child);
     state.set_status(ProxyStatus::Running);
 
@@ -428,28 +545,62 @@ fn spawn_proxy(app: AppHandle) -> Result<(), String> {
         Err(err) => log_line(&app, format!("[tray] {err}")),
     }
 
-    let reader_state = Arc::clone(&state);
+    // Decoupled sink task so the stdout/stderr pipe reader below NEVER blocks
+    // on stderr logging or WebView IPC (preventing Windows 4 KB sync pipe freezes).
+    let (sink_tx, mut sink_rx) = mpsc::channel::<SidecarSinkEvent>(SIDECAR_SINK_QUEUE_CAPACITY);
+    let sink_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(item) = sink_rx.recv().await {
+            match item {
+                SidecarSinkEvent::Notification(notification) => {
+                    let _ = sink_app.emit("proxy://notification", notification);
+                }
+                SidecarSinkEvent::StderrLine(line) => {
+                    log_line(&sink_app, line);
+                }
+                SidecarSinkEvent::StreamError(line) => {
+                    log_line(&sink_app, line);
+                }
+            }
+        }
+    });
+
+    let reader_state = Arc::clone(state);
     let reader_app = app.clone();
     let rpc = Arc::clone(&state.rpc);
     tauri::async_runtime::spawn(async move {
+        let mut framer = NdjsonFramer::default();
         while let Some(event) = events.recv().await {
             match event {
                 CommandEvent::Stdout(bytes) => {
-                    let line = String::from_utf8_lossy(&bytes);
-                    if let Some(notification) = rpc.handle_line(&line) {
-                        let _ = reader_app.emit("proxy://notification", notification);
+                    for line in framer.push_bytes(&bytes) {
+                        if let Some(notification) = rpc.handle_line(&line) {
+                            let _ = sink_tx.try_send(SidecarSinkEvent::Notification(notification));
+                        }
                     }
                 }
                 // stdout is the frame channel, so logs stay on stderr (§3) —
                 // and go to the window, where a GUI launch can see them.
-                CommandEvent::Stderr(bytes) => log_line(
-                    &reader_app,
-                    format!("[proxy] {}", String::from_utf8_lossy(&bytes).trim_end()),
-                ),
+                CommandEvent::Stderr(bytes) => {
+                    let raw = String::from_utf8_lossy(&bytes);
+                    for line in raw.lines() {
+                        let trimmed = line.trim_end();
+                        if !trimmed.is_empty() {
+                            let _ = sink_tx.try_send(SidecarSinkEvent::StderrLine(format!(
+                                "[proxy] {trimmed}"
+                            )));
+                        }
+                    }
+                }
                 CommandEvent::Error(err) => {
-                    log_line(&reader_app, format!("[proxy] stream error: {err}"))
+                    let _ = sink_tx.try_send(SidecarSinkEvent::StreamError(format!(
+                        "[proxy] stream error: {err}"
+                    )));
                 }
                 CommandEvent::Terminated(payload) => {
+                    if let Some(remaining) = framer.flush_remaining() {
+                        let _ = rpc.handle_line(&remaining);
+                    }
                     log_line(
                         &reader_app,
                         format!(
@@ -457,12 +608,13 @@ fn spawn_proxy(app: AppHandle) -> Result<(), String> {
                             payload.code, payload.signal
                         ),
                     );
-                    rpc.take_child();
+                    rpc.detach();
                     rpc.fail_pending("the proxy exited");
                     *reader_state.proxy_version.lock().unwrap() = None;
+                    *reader_state.consecutive_health_failures.lock().unwrap() = 0;
                     let expected = reader_state.stopping.swap(false, Ordering::SeqCst);
                     reader_state.set_status(exit_status(expected, payload.code, payload.signal));
-                    refresh_tray(&reader_app, &reader_state).await;
+                    refresh_tray_snapshot(&reader_app, &reader_state, None, None);
                     break;
                 }
                 _ => {}
@@ -474,79 +626,144 @@ fn spawn_proxy(app: AppHandle) -> Result<(), String> {
     // fills in the version and confirms the port is live (doc §3). It must run
     // in its own task: the reader above is the only thing pumping stdout, so
     // awaiting a reply from inside it would deadlock.
-    let probe_state = Arc::clone(&state);
+    let probe_state = Arc::clone(state);
     let probe_rpc = Arc::clone(&state.rpc);
     let probe_app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let probe_rpc2 = Arc::clone(&probe_rpc);
         match probe_rpc.call("status.get", json!({})).await {
             Ok(result) => {
                 let uptime_ms = result.get("uptimeMs").and_then(|v| v.as_u64());
+                let active_requests = result.get("activeRequests").and_then(|v| v.as_u64());
                 if let Some(version) = result.get("version").and_then(Value::as_str) {
                     *probe_state.proxy_version.lock().unwrap() = Some(version.to_string());
                 }
-                // Emit the full status event with uptime now that the proxy is ready.
-                let _ = probe_app.emit(
-                    "proxy://status",
-                    json!({
-                        "running": true,
-                        "port": probe_state.port,
-                        "label": format!("Running on :{} · (ver {})", probe_state.port, probe_state.proxy_version.lock().unwrap().as_deref().unwrap_or("")),
-                        "error": Value::Null,
-                        "reloadError": probe_state.reload_error.lock().unwrap().clone(),
-                        "uptimeMs": uptime_ms,
-                    }),
-                );
-                // Also refresh the tray icon/menu.
-                refresh_tray(&probe_app, &probe_state).await;
-
-                // Spawn periodic uptime refresher: ping proxy every 10s while running.
-                let uptime_state = Arc::clone(&probe_state);
-                let uptime_rpc = probe_rpc2;
-                let uptime_app = probe_app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
-                    loop {
-                        interval.tick().await;
-                        // Only refresh if proxy is still attached/running.
-                        if !uptime_state.rpc.is_attached() {
-                            break;
-                        }
-                        let rpc = Arc::clone(&uptime_rpc);
-                        match rpc.call("status.get", json!({})).await {
-                            Ok(result) => {
-                                let uptime_ms = result.get("uptimeMs").and_then(|v| v.as_u64());
-                                if let Some(version) = result.get("version").and_then(Value::as_str)
-                                {
-                                    *uptime_state.proxy_version.lock().unwrap() =
-                                        Some(version.to_string());
-                                }
-                                let _ = uptime_app.emit(
-                                    "proxy://status",
-                                    json!({
-                                        "running": true,
-                                        "port": uptime_state.port,
-                                        "label": format!("Running on :{} · (ver {})", uptime_state.port, uptime_state.proxy_version.lock().unwrap().as_deref().unwrap_or("")),
-                                        "error": Value::Null,
-                                        "reloadError": uptime_state.reload_error.lock().unwrap().clone(),
-                                        "uptimeMs": uptime_ms,
-                                    }),
-                                );
-                            }
-                            Err(err) => {
-                                eprintln!("[tray] periodic status.get failed: {err}");
-                                // If RPC fails, proxy might have died — stop the interval.
-                                break;
-                            }
-                        }
-                    }
-                });
+                *probe_state.consecutive_health_failures.lock().unwrap() = 0;
+                refresh_tray_snapshot(&probe_app, &probe_state, uptime_ms, active_requests);
             }
             Err(err) => eprintln!("[tray] status.get failed: {err}"),
         }
     });
 
     Ok(())
+}
+
+/// Check proxy liveness and auto-recover if wedged (or cleanly recycle when idle
+/// after an OS wake to flush stale Node/Undici keep-alive TCP sockets).
+async fn check_health_and_recover(
+    app: &AppHandle,
+    state: &Arc<ProxyState>,
+    reason: &str,
+    recycle_if_idle: bool,
+) {
+    let should_check = state.status().is_running() || state.rpc.is_attached();
+    if !should_check {
+        return;
+    }
+
+    // Skip if a manual start/stop/restart is already in progress.
+    let Ok(lock_probe) = state.lifecycle_lock.try_lock() else {
+        return;
+    };
+    drop(lock_probe);
+
+    match probe_health(state, HEALTH_PROBE_TIMEOUT).await {
+        Ok(result) => {
+            let uptime_ms = result.get("uptimeMs").and_then(|v| v.as_u64());
+            let active_requests = result
+                .get("activeRequests")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if let Some(version) = result.get("version").and_then(Value::as_str) {
+                *state.proxy_version.lock().unwrap() = Some(version.to_string());
+            }
+            *state.consecutive_health_failures.lock().unwrap() = 0;
+            if !state.status().is_running() && state.rpc.is_attached() {
+                state.set_status(ProxyStatus::Running);
+            }
+
+            if recycle_if_idle && active_requests == 0 {
+                log_line(
+                    app,
+                    format!(
+                        "[tray] {reason}: recycling idle proxy to flush stale post-wake sockets"
+                    ),
+                );
+                if let Err(err) = restart_proxy(app, state).await {
+                    log_line(app, format!("[tray] post-wake recycle failed: {err}"));
+                }
+            } else {
+                if recycle_if_idle {
+                    log_line(
+                        app,
+                        format!(
+                            "[tray] {reason}: proxy healthy with {active_requests} active request(s); keeping running"
+                        ),
+                    );
+                }
+                refresh_tray_snapshot(app, state, uptime_ms, Some(active_requests));
+            }
+        }
+        Err(err) => {
+            let failures = {
+                let mut count = state.consecutive_health_failures.lock().unwrap();
+                *count = count.saturating_add(1);
+                *count
+            };
+            let msg = format!("the proxy is unresponsive ({err})");
+            state.set_status(ProxyStatus::Failed(msg));
+            refresh_tray_snapshot(app, state, None, None);
+
+            if recycle_if_idle || failures >= UNHEALTHY_RESTART_THRESHOLD {
+                log_line(
+                    app,
+                    format!(
+                        "[tray] {reason}: proxy unresponsive ({err}, failures={failures}); auto-restarting"
+                    ),
+                );
+                if let Err(restart_err) = restart_proxy(app, state).await {
+                    log_line(
+                        app,
+                        format!("[tray] automatic proxy recovery failed: {restart_err}"),
+                    );
+                }
+            } else {
+                eprintln!(
+                    "[tray] {reason}: health probe failed ({err}, failures={failures}/{UNHEALTHY_RESTART_THRESHOLD})"
+                );
+            }
+        }
+    }
+}
+
+/// Spawn a lightweight cross-platform OS wake detector and periodic liveness watchdog.
+fn spawn_wake_watchdog(app: AppHandle, state: Arc<ProxyState>) {
+    tauri::async_runtime::spawn(async move {
+        let mut last_wall = SystemTime::now();
+        let mut last_mono = Instant::now();
+        let mut tick_count: u32 = 0;
+
+        loop {
+            tokio::time::sleep(WAKE_WATCHDOG_TICK).await;
+            let now_wall = SystemTime::now();
+            let now_mono = Instant::now();
+            let wall_elapsed = now_wall.duration_since(last_wall).ok();
+            let mono_elapsed = now_mono.saturating_duration_since(last_mono);
+            last_wall = now_wall;
+            last_mono = now_mono;
+            tick_count = tick_count.wrapping_add(1);
+
+            if is_wake_jump(wall_elapsed, mono_elapsed) {
+                let approx_secs = wall_elapsed
+                    .map(|d| d.as_secs())
+                    .unwrap_or_else(|| mono_elapsed.as_secs());
+                let reason = format!("OS wake detected (sleep gap ~{approx_secs}s)");
+                check_health_and_recover(&app, &state, &reason, true).await;
+                tick_count = 0;
+            } else if tick_count % PERIODIC_HEALTH_TICKS == 0 {
+                check_health_and_recover(&app, &state, "periodic health check", false).await;
+            }
+        }
+    });
 }
 
 /// Send one line to the window's LOG section (doc §5).
@@ -571,19 +788,21 @@ fn log_line(app: &AppHandle, line: impl AsRef<str>) {
 fn fail_start(app: &AppHandle, state: &Arc<ProxyState>, message: String) -> String {
     emit_log(app, &format!("[tray] {message}"));
     state.set_status(ProxyStatus::Failed(message.clone()));
-    let app_clone = app.clone();
-    let state_clone = Arc::clone(state);
-    tauri::async_runtime::spawn(async move {
-        refresh_tray(&app_clone, &state_clone).await;
-    });
+    refresh_tray_snapshot(app, state, None, None);
     message
 }
 
-/// Stop the proxy: ask it to shut down, then make sure it is gone.
+/// Stop the proxy: ask it to shut down (bounded), then make sure it is gone.
 async fn stop_proxy(app: &AppHandle, state: &Arc<ProxyState>) {
+    let _guard = state.lifecycle_lock.lock().await;
+    stop_proxy_locked(app, state).await;
+}
+
+async fn stop_proxy_locked(app: &AppHandle, state: &Arc<ProxyState>) {
     if !state.rpc.is_attached() {
         state.set_status(ProxyStatus::Stopped);
-        refresh_tray(app, state).await;
+        *state.consecutive_health_failures.lock().unwrap() = 0;
+        refresh_tray_snapshot(app, state, None, None);
         return;
     }
 
@@ -593,25 +812,41 @@ async fn stop_proxy(app: &AppHandle, state: &Arc<ProxyState>) {
 
     // `shutdown` replies `{ok}` and *then* exits (src/rpc.ts), so a successful
     // reply is not proof it is gone — the kill is the backstop.
-    if let Err(err) = Arc::clone(&state.rpc).call("shutdown", json!({})).await {
-        eprintln!("[tray] shutdown call failed ({err}); killing the child");
+    let graceful_ok = match Arc::clone(&state.rpc)
+        .call_with_timeout("shutdown", json!({}), RPC_SHUTDOWN_TIMEOUT)
+        .await
+    {
+        Ok(_) => true,
+        Err(err) => {
+            eprintln!("[tray] shutdown call failed ({err}); killing the child immediately");
+            false
+        }
+    };
+
+    if graceful_ok {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while state.rpc.is_attached() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     if state.rpc.kill() {
         state.rpc.fail_pending("the proxy was stopped");
     }
     *state.proxy_version.lock().unwrap() = None;
+    *state.consecutive_health_failures.lock().unwrap() = 0;
     state.set_status(ProxyStatus::Stopped);
-    refresh_tray(app, state).await;
+    refresh_tray_snapshot(app, state, None, None);
 }
 
 async fn restart_proxy(app: &AppHandle, state: &Arc<ProxyState>) -> Result<(), String> {
-    stop_proxy(app, state).await;
+    let _guard = state.lifecycle_lock.lock().await;
+    stop_proxy_locked(app, state).await;
     // The child exits asynchronously, so the port may still be held. Spawning
     // into a held port fails `listen`, so RPC never starts and the child dies
     // (doc §3) — waiting is the difference between a restart and a crash.
     wait_for_port_free(state.port).await;
-    spawn_proxy(app.clone())
+    spawn_proxy_locked(app.clone(), state)
 }
 
 /// Wait, bounded, for the proxy's port to be released after a kill.
@@ -778,9 +1013,9 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
     tauri::async_runtime::spawn(async move {
         match id.as_str() {
             "toggle" => {
-                if state.status().is_running() {
+                if state.status().is_running() || state.rpc.is_attached() {
                     stop_proxy(&app, &state).await;
-                } else if let Err(err) = spawn_proxy(app.clone()) {
+                } else if let Err(err) = start_proxy(app.clone(), &state).await {
                     eprintln!("[tray] {err}");
                 }
             }
@@ -854,12 +1089,15 @@ async fn proxy_status(app: AppHandle) -> Result<Value, String> {
     let state = state_of(&app);
 
     let mut payload = if state.rpc.is_attached() {
-        match Arc::clone(&state.rpc).call("status.get", json!({})).await {
+        match probe_health(&state, HEALTH_PROBE_TIMEOUT).await {
             Ok(result) => result,
-            Err(err) => json!({ "running": false, "error": err.to_string() }),
+            Err(err) => json!({ "running": false, "error": err }),
         }
     } else {
-        json!({ "running": false })
+        match state.status() {
+            ProxyStatus::Failed(err) => json!({ "running": false, "error": err }),
+            _ => json!({ "running": false }),
+        }
     };
 
     let Some(object) = payload.as_object_mut() else {
@@ -898,8 +1136,9 @@ async fn proxy_status(app: AppHandle) -> Result<Value, String> {
 }
 
 #[tauri::command]
-fn proxy_start(app: AppHandle) -> Result<(), String> {
-    spawn_proxy(app)
+async fn proxy_start(app: AppHandle) -> Result<(), String> {
+    let state = state_of(&app);
+    start_proxy(app, &state).await
 }
 
 #[tauri::command]
@@ -913,6 +1152,18 @@ async fn proxy_stop(app: AppHandle) -> Result<(), String> {
 async fn proxy_restart(app: AppHandle) -> Result<(), String> {
     let state = state_of(&app);
     restart_proxy(&app, &state).await
+}
+
+#[tauri::command]
+async fn proxy_check_health(
+    app: AppHandle,
+    reason: Option<String>,
+    recycle_if_idle: Option<bool>,
+) -> Result<(), String> {
+    let state = state_of(&app);
+    let label = reason.unwrap_or_else(|| "client resume health check".to_string());
+    check_health_and_recover(&app, &state, &label, recycle_if_idle.unwrap_or(false)).await;
+    Ok(())
 }
 
 /// Thin pass-through so the window can reach the rest of the doc §3 surface
@@ -975,5 +1226,31 @@ mod tests {
             ProxyStatus::Failed(message) => assert!(message.contains("Some(9)"), "{message}"),
             other => panic!("expected Failed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wake_jump_detection_covers_macos_windows_and_normal_ticks() {
+        assert!(!is_wake_jump(
+            Some(Duration::from_secs(5)),
+            Duration::from_secs(5)
+        ));
+        assert!(!is_wake_jump(
+            Some(Duration::from_secs(14)),
+            Duration::from_secs(5)
+        ));
+        // macOS sleep/wake: wall clock jumps while monotonic stays ~5s
+        assert!(is_wake_jump(
+            Some(Duration::from_secs(60)),
+            Duration::from_secs(5)
+        ));
+        // Windows sleep/wake: both wall clock and monotonic clock jump
+        assert!(is_wake_jump(
+            Some(Duration::from_secs(45)),
+            Duration::from_secs(45)
+        ));
+        // NTP wall-clock rollback with normal tick: no false wake
+        assert!(!is_wake_jump(None, Duration::from_secs(5)));
+        // Wall-clock rollback with large monotonic jump: still detected
+        assert!(is_wake_jump(None, Duration::from_secs(20)));
     }
 }
